@@ -39,7 +39,7 @@ AdInsight analyzes 2,833 short-form video ads from the AdsTrace dataset. It comb
 
 ## Project Structure
 ```
-AdLens/
+AdInsight/
 ├── data/
 │   ├── raw/                        # Downloaded from HuggingFace (not in Git)
 │   │   ├── ictr/ictr/              # Per-second conversion rate CSVs (2,833 files)
@@ -55,6 +55,7 @@ AdLens/
 │       ├── ictr_aligned.parquet    # ICTR curves resampled to 20 time bins
 │       ├── dataset_with_cate.parquet # CATE estimates per ad
 │       ├── dataset_final.parquet   # Final dataset with LLM explanations
+│       ├── routing_decisions.parquet # Per-ad routing decisions (Stage 2)
 │       └── causal_meta.json        # Treatment / outcome / confounder lists
 │
 ├── src/
@@ -64,28 +65,38 @@ AdLens/
 │   │   ├── extract_features.py     # Week 2: keyword + ICTR features
 │   │   ├── clip_features.py        # Week 3: CLIP visual zero-shot classification
 │   │   └── build_dataset.py        # Week 4: merge, define treatments + outcomes
-│   └── causal/
-│       ├── dml_estimate.py         # Week 5: LinearDML + CausalForest
-│       ├── temporal_triggers.py    # Week 6: peak detection + curve comparison
-│       └── temporal_viz.py         # Week 6: visualization
-│   └── llm/
-│       └── explain.py              # Week 7: LLM explanation layer (Ollama)
+│   ├── causal/
+│   │   ├── dml_estimate.py         # Week 5: LinearDML + naive OLS baseline + CausalForest
+│   │   ├── temporal_triggers.py    # Week 6: peak detection + curve comparison
+│   │   └── temporal_viz.py         # Week 6: visualization
+│   ├── llm/
+│   │   └── explain.py              # Week 7: LLM explanation layer (Ollama)
+│   └── routing/
+│       ├── adaptive_router.py      # Stage 2 Module 1: router training + held-out eval
+│       └── budget_attribution.py   # Stage 2 Module 2: budget sweep + curve generation
 │
 ├── outputs/
-│   ├── ate_results.csv             # ATE estimates per treatment
-│   ├── temporal_summary.csv        # Treated vs control ICTR lift per treatment
-│   ├── curve_comparisons.json      # Full ICTR curve data per treatment
-│   ├── feature_importance.csv      # Causal forest heterogeneity drivers
-│   ├── quartile_analysis.csv       # CATE by feature quartile
-│   ├── portfolio_insight.txt       # LLM-generated strategic memo
-│   ├── ad_explanations.csv         # Per-ad LLM explanations (top/bottom 5)
-│   └── temporal_triggers.png       # Treated vs control ICTR curve plots
+│   ├── ate_results.csv                  # DML ATE estimates per treatment (raw p, FDR q-value)
+│   ├── ate_vs_naive_comparison.csv      # DML ATE vs. naive OLS baseline, side by side
+│   ├── placebo_results.csv              # Placebo (shuffled-treatment) refutation test results
+│   ├── temporal_summary.csv             # Treated vs control ICTR lift per treatment
+│   ├── curve_comparisons.json           # Full ICTR curve data per treatment (raw + FDR sig windows)
+│   ├── feature_importance.csv           # Causal forest heterogeneity drivers
+│   ├── quartile_analysis.csv            # CATE by feature quartile
+│   ├── portfolio_insight.txt            # LLM-generated strategic memo
+│   ├── ad_explanations.csv              # Per-ad LLM explanations (top/bottom 5)
+│   ├── temporal_triggers.png            # Treated vs control ICTR curve plots
+│   ├── router_meta.json                 # Router CV AUC + held-out AUC + feature list
+│   ├── router_feature_importance.csv    # Router feature importances
+│   ├── routing_eval.json                # Router precision/recall/F1 by budget (held-out)
+│   ├── budget_curve.json                # CATE R² at each CLIP budget level
+│   └── budget_attribution.png           # Budget-accuracy tradeoff plots
 │
 ├── notebooks/
 │   └── 01_EDA.ipynb                # Data exploration + schema inspection
 │
 ├── app/
-│   └── streamlit_app.py            # Interactive demo (4 pages)
+│   └── streamlit_app.py            # Interactive demo (5 pages)
 │
 ├── requirements.txt
 └── README.md
@@ -105,24 +116,29 @@ AdsInsight (HuggingFace)
   - Softmax normalization + z-score standardization
         ↓
 [Week 4] Causal dataset construction
-  - Treatments: 10 binary content strategy variables
+  - Treatments: 9 binary content-timing variables (+ 1 descriptive-only: T_peak_in_last_quarter)
   - Outcomes: Y_mean_ictr, Y_max_ictr, Y_late_early_ratio, Y_ictr_slope
-  - Confounders: 8 CLIP visual scores + 4 structural features
+  - Confounders: 8 CLIP visual scores + 4 structural features (12 total)
         ↓
 [Week 5] Double Machine Learning (EconML)
-  - LinearDML → ATE per treatment
+  - Naive OLS baseline → Y ~ T + X, no cross-fitting (see Validation & Limitations)
+  - LinearDML → ATE per treatment, with FDR correction + placebo refutation test
   - CausalForestDML → CATE per ad + feature importance
         ↓
 [Week 6] Temporal trigger discovery
   - Peak detection via scipy.signal.find_peaks
   - ICTR curve alignment (20-bin resampling)
-  - Treated vs control t-test per time window
+  - Treated vs control t-test per time window, pooled FDR correction
         ↓
 [Week 7] LLM explanation layer
   - Per-ad analysis for top/bottom performers
   - Portfolio-level strategic memo
         ↓
 [Week 8] Streamlit demo
+        ↓
+[Stage 2] Adaptive multimodal routing
+  - Module 1: router (held-out test split), predicts which ads need CLIP
+  - Module 2: budget-aware attribution, CATE R² vs. CLIP budget curve
 ```
 ## Treatment Variables
 | Variable | Description | Prevalence |
@@ -133,32 +149,41 @@ AdsInsight (HuggingFace)
 | `T_early_promo` | Promo in first half | 30.6% |
 | `T_promo_first_5s` | Promo in first 5 seconds | 33.8% |
 | `T_promo_first_3s` | Promo in first 3 seconds | 26.1% |
-| `T_promo_last_5s` | Promo in last 5 seconds | Varies |
+| `T_promo_last_5s` | Promo in last 5 seconds | 9.0% |
 | `T_cta_early` | CTA in first half | 41.4% |
 | `T_cta_late` | CTA in second half | 11.9% |
-| `T_peak_in_last_quarter` | Conversion peak in last 25% | 47.3% |
+| `T_peak_in_last_quarter` | Conversion peak in last 25% *(descriptive only — not used as a DML treatment, see Validation & Limitations)* | 47.3% |
 
 ## Methods
+- Naive OLS Baseline
+Runs `Y ~ T + X` via plain OLS regression — no cross-fitting, no orthogonalization — alongside DML for every treatment. This is exactly the "naive" estimate DML is designed to improve on; comparing the two quantifies how much the confounder adjustment actually changes the answer. See Validation & Limitations for results (including a sign flip for `T_promo_last_5s`).
+
 - Double Machine Learning (DML)
-Uses econml.dml.LinearDML with GradientBoostingRegressor (outcome model) and LogisticRegressionCV (treatment model). Residualizes both Y and T on confounders X, then estimates the treatment effect from the residuals. Provides ATE with 95% confidence intervals.
+Uses econml.dml.LinearDML with GradientBoostingRegressor (outcome model) and LogisticRegressionCV (treatment model). Residualizes both Y and T on confounders X via cross-fitting, then estimates the treatment effect from the residuals. Provides ATE with 95% confidence intervals, p-values (derived from the CI via normal approximation), and Benjamini-Hochberg FDR correction across all treatments tested. Refutation-tested via a placebo test (treatment column shuffled, DML rerun) on the top treatments by |ATE|.
 
 - Causal Forest
-Uses econml.dml.CausalForestDML to estimate heterogeneous treatment effects (CATE) per ad. Feature importance identifies which confounders drive treatment effect heterogeneity.
+Uses econml.dml.CausalForestDML to estimate heterogeneous treatment effects (CATE) per ad. Feature importance identifies which confounders drive treatment effect heterogeneity. Run on the treatment most likely to survive FDR correction, falling back to largest |ATE| with an explicit "exploratory" flag if none do.
 
 - Temporal Trigger Discovery
 
   - scipy.signal.find_peaks detects ICTR peaks per ad.
   - ICTR series resampled to 20 bins for cross-ad alignment.
-  - Per-bin t-tests compare treated vs control groups.
+  - Per-bin t-tests compare treated vs control groups, with pooled FDR correction across all treatments × time bins.
   - Content 3 seconds before each peak classified by keyword type.
 
 ## Causal Confounders
+
+12 confounders total (8 CLIP visual scores + 4 structural features) — full list in `data/processed/causal_meta.json`. Representative examples:
 
 | Confounder | Type | Rationale |
 | :--- | :--- | :--- |
 | `vis_product_close-up` | CLIP softmax | Visual style affects both content strategy and conversion |
 | `vis_person_using_product` | CLIP softmax | Lifestyle vs product-focused framing |
 | `vis_celebrity_endorsement` | CLIP softmax | Brand positioning signal |
+| `vis_lifestyle_scene` | CLIP softmax | Lifestyle vs. functional framing |
+| `vis_discount_price_display` | CLIP softmax | On-screen price/discount visuals, distinct from spoken price cues |
+| `vis_text_overlay_promotion` | CLIP softmax | On-screen promotional text, distinct from spoken promo keywords |
+| `vis_unboxing_scene` | CLIP softmax | Product-reveal framing |
 | `duration_sec` | Structural | Longer ads can include more content types |
 | `speech_rate` | Structural | Information density proxy |
 | `n_segments` | Structural | Content complexity |
@@ -170,7 +195,9 @@ Uses econml.dml.CausalForestDML to estimate heterogeneous treatment effects (CAT
 - Keyword-based treatment variables miss visual and tonal cues (73.6% of triggers unclassified).
 - CLIP ViT-B/32 trained on English data however for Chinese text classification it might not work well.
 - No randomization: causal estimates rely on unconfoundedness assumption.
-- ATE not statistically significant for any treatment but heterogeneous effects dominate.
+- ATE not statistically significant for any treatment after FDR correction and placebo testing — see [Validation & Limitations](#validation--limitations) for the full audit, including a power analysis showing the dataset is underpowered to detect effects this small.
+- Audio (`audios_16k/`) is only used indirectly via Whisper transcription; paralinguistic signal (tone, background music, prosody) is not separately modeled.
+- No true time-based validation for the router: the AdsTrace dataset has no timestamp field, so a "train on older ads, test on newer ads" robustness check (relevant to production content drift) could not be implemented.
 
 ---
 ## Stage 2: Adaptive Multimodal Routing
@@ -224,10 +251,10 @@ the *CATE estimate*, not raw conversion rates.
 ### Files
 | File | Description |
 |------|-------------|
-| `src/routing/adaptive_router.py` | Router training + evaluation |
+| `src/routing/adaptive_router.py` | Router training + held-out evaluation |
 | `src/routing/budget_attribution.py` | Budget sweep + curve generation |
-| `outputs/routing_decisions.parquet` | Per-ad routing decisions |
-| `outputs/router_meta.json` | Router AUC + feature list |
+| `outputs/routing_decisions.parquet` | Per-ad routing decisions (production model, refit on 100% of data after held-out eval) |
+| `outputs/router_meta.json` | Router CV AUC + held-out AUC + feature list |
 | `outputs/budget_curve.json` | R² at each budget level |
 | `outputs/budget_attribution.png` | Budget-accuracy tradeoff plots |
 
@@ -259,6 +286,8 @@ The held-out AUC matches the cross-validated training AUC almost exactly, indica
 
 Production routing decisions (`routing_decisions.parquet`) are generated by a router refit on 100% of the data, once the honest test-set performance above had already been established — standard practice once you trust the number, but the reported metrics themselves never touch that refit model.
 
+**Not implemented**: a time-based split (train on older ads, test on newer ads) would more directly test robustness to content-trend drift than a random split does. This wasn't implemented because the AdsTrace dataset has no timestamp or date field of any kind — the closest candidates (numeric `ad_id`, the dataset's own `split.json`) don't reliably encode chronological order. If timestamped data were available, this would be the natural next validation step.
+
 ### Module 1.5 — Causal validation (DML treatment effects)
 
 Nine content-timing treatments (promo/CTA timing) were tested via `LinearDML` against `Y_mean_ictr`, with three layers of validation:
@@ -275,7 +304,7 @@ The same FDR correction was applied to `temporal_triggers.py`'s time-window t-te
 
 ### Naive baseline comparison
 
-Alongside the DML estimates, a naive OLS baseline (`Y ~ T + X`, with no cross-fitting or orthogonalization) was run for all 9 treatments to quantify what confounder adjustment actually changes. Both methods agree on the headline result — 0/9 significant either way — but several point estimates shift meaningfully, and `T_promo_last_5s` flips sign entirely (naive: +0.00084, DML: -0.00063). This confirms the confounders (visual style, duration, speech rate) are doing real adjustment work, even though the resulting estimates remain too small to distinguish from zero given this sample size (see Power Analysis above).
+Alongside the DML estimates, a naive OLS baseline (`Y ~ T + X`, with no cross-fitting or orthogonalization) was run for all 9 treatments to quantify what confounder adjustment actually changes. Both methods agree on the headline result — 0/9 significant either way — but several point estimates shift meaningfully, and `T_promo_last_5s` flips sign entirely (naive: +0.00084, DML: -0.00063). This confirms the confounders (visual style, duration, speech rate) are doing real adjustment work, even though the resulting estimates remain too small to distinguish from zero given this sample size (see Power Analysis below).
 
 ### Module 2 — Budget-Aware Attribution
 
