@@ -9,6 +9,7 @@ import numpy as np
 import json
 from pathlib import Path
 from econml.dml import LinearDML, CausalForestDML
+from econml.dr import DRLearner
 from sklearn.ensemble import GradientBoostingRegressor, RandomForestClassifier
 from sklearn.linear_model import LassoCV, LogisticRegressionCV
 from sklearn.model_selection import cross_val_score
@@ -138,6 +139,103 @@ def run_naive_ols(df, treatment, outcome, confounders):
     }
 
 
+def run_drlearner(df, treatment, outcome, confounders):
+    """
+    DRLearner (doubly robust): combines a propensity model AND an
+    outcome-regression model. Unlike LinearDML, the ATE estimate stays
+    consistent even if ONE of the two nuisance models is misspecified —
+    "doubly robust" means either one being right is enough. Comparing
+    this against LinearDML checks whether the ATE is sensitive to which
+    modeling assumption you lean on.
+    """
+    X = df[confounders].values
+    T = df[treatment].values
+    Y = df[outcome].values
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    est = DRLearner(
+        model_propensity=LogisticRegressionCV(
+            cv=3, max_iter=1000, random_state=42
+        ),
+        model_regression=GradientBoostingRegressor(
+            n_estimators=100, max_depth=3, random_state=42
+        ),
+        cv=3,
+        random_state=42
+    )
+    est.fit(Y, T, X=X_scaled)
+
+    ate = est.ate(X_scaled)
+    ate_inf = est.ate_interval(X_scaled, alpha=0.05)
+    se = (float(ate_inf[1]) - float(ate_inf[0])) / (2 * 1.96)
+    z = ate / se if se > 0 else 0.0
+    p_value = 2 * (1 - norm.cdf(abs(z)))
+
+    return {
+        "treatment": treatment,
+        "dr_ate": float(ate),
+        "dr_ci_lower": float(ate_inf[0]),
+        "dr_ci_upper": float(ate_inf[1]),
+        "dr_p": float(p_value)
+    }
+
+
+def run_ipw(df, treatment, outcome, confounders, n_bootstrap=200, seed=42):
+    """
+    Inverse Propensity Weighting (Horvitz-Thompson estimator). Reweights
+    treated/control units by 1/propensity so they look like a randomized
+    comparison. Propensities are clipped to [0.01, 0.99] to stabilize
+    weights — without clipping, a handful of near-0/near-1 propensity
+    ads get enormous weights and can swing the estimate wildly. This is
+    exactly the failure mode our prop_min/prop_max diagnostics were
+    already flagging for treatments with poor overlap.
+
+    Note: for speed, the propensity model is fit ONCE on the full data,
+    and only the resampling (not the refit) happens inside the bootstrap
+    loop. A stricter version would refit the propensity model within
+    each bootstrap sample too — worth flagging as a simplification if asked.
+    """
+    X = df[confounders].values
+    T = df[treatment].values
+    Y = df[outcome].values
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    prop_model = LogisticRegressionCV(cv=3, max_iter=1000, random_state=42)
+    prop_model.fit(X_scaled, T)
+    e = prop_model.predict_proba(X_scaled)[:, 1]
+    e_clipped = np.clip(e, 0.01, 0.99)
+
+    def _ipw_ate(T_, Y_, e_):
+        return np.mean(T_ * Y_ / e_) - np.mean((1 - T_) * Y_ / (1 - e_))
+
+    ate = _ipw_ate(T, Y, e_clipped)
+
+    rng = np.random.RandomState(seed)
+    n = len(df)
+    boot_ates = np.array([
+        _ipw_ate(T[idx], Y[idx], e_clipped[idx])
+        for idx in (rng.randint(0, n, n) for _ in range(n_bootstrap))
+    ])
+    ci_lower, ci_upper = np.percentile(boot_ates, [2.5, 97.5])
+    se = boot_ates.std()
+    z = ate / se if se > 0 else 0.0
+    p_value = 2 * (1 - norm.cdf(abs(z)))
+
+    return {
+        "treatment": treatment,
+        "ipw_ate": float(ate),
+        "ipw_ci_lower": float(ci_lower),
+        "ipw_ci_upper": float(ci_upper),
+        "ipw_p": float(p_value),
+        "ipw_prop_min": float(e.min()),
+        "ipw_prop_max": float(e.max())
+    }
+
+
 
 def run_placebo_test(df, treatment, outcome, confounders, n_shuffles=5, seed=42):
     """
@@ -251,6 +349,34 @@ def main():
 
     df_results.to_csv(OUTPUTS_DIR / "ate_vs_naive_comparison.csv", index=False)
     print("✓ Saved outputs/ate_vs_naive_comparison.csv")
+
+    # ── Alternative estimators: DRLearner + IPW ───────────────
+    # DML is one specific way to adjust for confounders. Running two
+    # more — doubly robust (DRLearner) and inverse-propensity-weighting
+    # (IPW) — checks whether the ATE is an artifact of DML's particular
+    # modeling choices, or holds up across meaningfully different
+    # estimation strategies.
+    print("\n=== Alternative estimators: DRLearner + IPW ===")
+    dr_results, ipw_results = [], []
+    for t in treatments_to_run:
+        dr_res = run_drlearner(df, t, outcome, confounders)
+        ipw_res = run_ipw(df, t, outcome, confounders)
+        dr_results.append(dr_res)
+        ipw_results.append(ipw_res)
+        print(f"  {t:20s} DR_ate={dr_res['dr_ate']:.6f}  "
+              f"IPW_ate={ipw_res['ipw_ate']:.6f}  "
+              f"(prop range [{ipw_res['ipw_prop_min']:.3f}, {ipw_res['ipw_prop_max']:.3f}])")
+
+    df_results = df_results.merge(pd.DataFrame(dr_results), on="treatment")
+    df_results = df_results.merge(pd.DataFrame(ipw_results), on="treatment")
+
+    print("\n=== 4-way estimator comparison ===")
+    print(df_results[["treatment", "naive_ate", "ate", "dr_ate", "ipw_ate"]]
+          .rename(columns={"ate": "dml_ate"})
+          .to_string(index=False))
+
+    df_results.to_csv(OUTPUTS_DIR / "estimator_comparison.csv", index=False)
+    print("✓ Saved outputs/estimator_comparison.csv")
 
     # ── FDR correction across all treatments tested ──────────
     # We ran multiple independent significance tests (one per
